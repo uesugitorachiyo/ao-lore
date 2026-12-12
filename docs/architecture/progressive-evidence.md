@@ -34,6 +34,21 @@ and reserves an initial slot per eligible source before filling remaining
 blocks. Selection has fixed document, block, character, and UTF-8 byte budgets;
 it never truncates, synthesizes, or opens an original file.
 
+The `evidence-sets-v4-revisions` selector examines all eligible documents in
+one validated generation (up to 1,024). A document's identifier position no
+longer determines whether it can be found. Limits on the number of returned
+blocks and the 20,000-character and 20,000-byte seed budgets still apply.
+Scanning a full generation increases work compared with scoring a prefix.
+
+For lexical ranking, each document contributes once to the frequency of each
+query term. Simple English plural normalization also applies to the restricted
+term check. Explicit correction and change language can lift a matching block.
+Tentative and archival wording can lower it. Historical questions reduce the
+preference for changes. These English text heuristics do not parse dates,
+decide authority, resolve conflicting claims, rewrite
+history, or assign freshness. All returned excerpts keep their original
+evidence identities. The query identifier includes the selector version.
+
 Restricted documents never supply ranking features or rendered evidence. A
 direct restricted request refuses, while an unrelated restricted document must
 not block a named public subject. Stale selected material remains an
