@@ -30,6 +30,7 @@ _DOCUMENT_ID = re.compile(r"^(?:sha256:[0-9a-f]{64}|[a-z0-9][a-z0-9._-]{0,127})$
 _MEDIA = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$")
 _DATE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 _SOURCE_SEGMENT = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+MAX_GENERATION_DOCUMENTS = 1024
 _MAX_IR_BYTES = 16 * 1024 * 1024
 _MAX_GENERATION_BYTES = 256 * 1024 * 1024
 _MAX_BLOCKS = 50_000
@@ -247,7 +248,7 @@ def validate_workspace_document_generation(value: object) -> dict[str, object]:
     if (sequence == 1) != (prior is None):
         raise ContractError("workspace document generation lineage differs")
     raw_documents = body["documents"]
-    if type(raw_documents) is not list or len(raw_documents) > 1024:
+    if type(raw_documents) is not list or len(raw_documents) > MAX_GENERATION_DOCUMENTS:
         raise ContractError("workspace documents are invalid")
     documents = []
     binding_keys = ("document_id", "document_ir_digest", "source_id", "source_digest", "source_record_digest",

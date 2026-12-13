@@ -8,15 +8,27 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+from .document_evidence_contracts import MAX_GENERATION_DOCUMENTS
 
-RETRIEVAL_VERSION = "evidence-sets-v3-cohort"
+
+RETRIEVAL_VERSION = "evidence-sets-v4-revisions"
 MAX_EVIDENCE_CHARACTERS = 20_000
 MAX_EVIDENCE_UTF8_BYTES = 20_000
-MAX_CANDIDATE_DOCUMENTS = 64
+MAX_CANDIDATE_DOCUMENTS = MAX_GENERATION_DOCUMENTS
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _NAME = re.compile(r"(?:[A-Z][\w-]*)(?:\s+(?:[A-Z][\w-]*)){1,5}")
 _STOP = frozenset("a an the and or of to in on at by for from with as is are was were be been this that these those what which where when why how please tell give show find list name include including across applicable applies apply specified before after since until exactly required requirement return full values value number numeric strings word only answer".split())
 _DIRECTIVES = frozenset("return full values value number numeric strings word evaluation date only answer".split())
+_HISTORY = re.compile(r"\b(?:original(?:ly)?|initial(?:ly)?|previous(?:ly)?|former(?:ly)?|before|first|historical)\b", re.I)
+_REVISION = re.compile(
+    r"\b(?:amend(?:ed|ment)?|revis(?:ed|ion)|correct(?:ed|ion)|effective|replac(?:e[ds]?|ing|ement)"
+    r"|supersed(?:e[ds]?|ing)|chang(?:e[ds]?|ing)|switched|updated?|now|as of|takes over|is the new)\b", re.I)
+_TENTATIVE = re.compile(
+    r"\b(?:draft|propos(?:al|ed)|tentative|rumou?r|unapproved|not approved|pending approval"
+    r"|speculation|not confirmed|suggest(?:ed|ion)|no decision)\b", re.I)
+_ARCHIVED = re.compile(
+    r"\b(?:archived|obsolete|outdated|withdrawn|out[- ]of[- ]date|for reference only"
+    r"|historic(?:al)? only|keepsake|discard it)\b", re.I)
 _NUMERIC = frozenset("price fee cost charge invoice quantity total sum response target limit elapsed hour hours effective amendment replace".split())
 _COHORT = re.compile(r"\b(?:same|other|all|every|across|portfolio|cohort)\b", re.I)
 _PROVIDER = re.compile(r"\b(?:provider|vendor|supplier|contractor)\b", re.I)
@@ -36,8 +48,28 @@ def _normal(value: str) -> str:
     return unicodedata.normalize("NFKC", value).casefold().replace("_", " ")
 
 
+def _term(word: str) -> str:
+    # Fold regular English plurals consistently for relevance and access checks.
+    if len(word) >= 5 and word.isascii() and word.isalpha() and word.endswith("s"):
+        if word.endswith("ies"):
+            return word[:-3] + "y"
+        if not word.endswith(("ss", "us", "is")):
+            return word[:-1]
+    return word
+
+
 def _tokens(value: str) -> frozenset[str]:
-    return frozenset(word for word in _WORD.findall(_normal(value)) if word not in _STOP)
+    return frozenset(_term(word) for word in _WORD.findall(_normal(value)) if word not in _STOP)
+
+
+def _revision_weight(text: str, historical: bool) -> float:
+    # Soft ranking only. Never infer a date, replace an earlier source, or
+    # promote a block to "current" based on the words in its body.
+    if _TENTATIVE.search(text) or _ARCHIVED.search(text):
+        return -2.5
+    if _REVISION.search(text):
+        return -1.0 if historical else 2.5
+    return 0.0
 
 
 def _blocks(values: list[dict[str, Any]]):
@@ -161,10 +193,18 @@ def select_document_blocks(current: dict[str, Any], prompt: str, limit: int) -> 
                   if not focused or subject in focused]
     if not candidates:
         candidates = documents
-    candidates = candidates[:MAX_CANDIDATE_DOCUMENTS]
-    frequency = Counter(term for document, blocks, _ in candidates
-                        for block in blocks for term in _tokens(block["text"]))
-    count = max(1, len(candidates))
+    # The generation contract bounds the scan. An identifier prefix has no
+    # bearing on relevance. Count each query term at most once per document.
+    frequency: Counter[str] = Counter()
+    for _, blocks, _ in candidates:
+        present = set()
+        for block in blocks:
+            present.update(terms.intersection(_tokens(block["text"])))
+        frequency.update(present)
+    weights = {word: max(0.5, math.log1p((len(candidates) - n + .5) / (n + .5)))
+               for word, n in frequency.items()}
+    historical = bool(_HISTORY.search(prompt))
+    explicit_status = bool(_TENTATIVE.search(prompt) or _ARCHIVED.search(prompt))
     ranked: list[tuple[float, int, dict[str, Any], dict[str, Any]]] = []
     freshness = False
     for document, blocks, subject in candidates:
@@ -177,28 +217,28 @@ def select_document_blocks(current: dict[str, Any], prompt: str, limit: int) -> 
             overlap = content_terms.intersection(block_terms) or terms.intersection(block_terms)
             if not overlap:
                 continue
-            score = sum(max(0.5, math.log1p((count - frequency[term] + .5) / (frequency[term] + .5)))
-                        for term in overlap)
+            score = math.fsum(weights[term] for term in sorted(overlap))
             text = block["text"]
             if phrase and phrase in " ".join(_WORD.findall(_normal(text))):
                 score += 10.0
             heading = block.get("type") == "heading" or text.lstrip().startswith("#")
             if terms.intersection(_NUMERIC) and re.search(r"\d", text):
                 score += 2.0
-            if re.search(r"\b(?:effective|amend|replace|supersed)\w*\b", text, re.I):
-                score += 1.5
+            if not explicit_status:
+                score += _revision_weight(text, historical)
             if heading:
                 score *= .12
             ranked.append((score, ordinal, document, block))
     ranked.sort(key=lambda item: (-item[0], item[2]["document_id"], item[1], item[3]["id"]))
     per_document: set[str] = set()
+    selected_ids: set[tuple[str, str]] = set()
     selected: list[tuple[dict[str, Any], dict[str, Any]]] = []
     characters = bytes_used = 0
-    incomplete = len(candidates) == MAX_CANDIDATE_DOCUMENTS
+    incomplete = False
     for diversity in (True, False):
         for _, _, document, block in ranked:
             identity = (document["document_id"], block["id"])
-            if identity in {(doc["document_id"], value["id"]) for doc, value in selected}:
+            if identity in selected_ids:
                 continue
             if diversity and document["document_id"] in per_document:
                 continue
@@ -210,6 +250,7 @@ def select_document_blocks(current: dict[str, Any], prompt: str, limit: int) -> 
                 incomplete = True
                 continue
             selected.append((document, block))
+            selected_ids.add(identity)
             per_document.add(document["document_id"])
             characters += len(text)
             bytes_used += size
